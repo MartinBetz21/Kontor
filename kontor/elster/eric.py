@@ -99,12 +99,18 @@ def steuernummer13(steuernummer: str, bufa: str) -> str:
             lib.EricRueckgabepufferFreigeben(buf)
 
 
-def _vorgang(lib, xml: str, datenart: str, flags: int, druck=None, krypto=None) -> dict:
+def _vorgang(lib, xml: str, datenart: str, flags: int, druck=None, krypto=None, transfer=None) -> dict:
+    """`transfer`: bei der Datenabholung mit Versand ein `ctypes.c_uint32`, für die Anfrage mit 0 belegt; ERiC trägt das
+    Handle ein, Bestätigung derselben Abholung bekommt dasselbe Objekt (API-Referenz `EricTransferHandle`). Ohne Handle
+    lehnt ERiC mit 610001227 (ERIC_GLOBAL_TRANSFERHANDLE) ab; Kontor meldet das vorher, ohne ERiC aufzurufen."""
+    if transfer is None and flags & ERIC_SENDE and "<Verfahren>ElsterDatenabholung</Verfahren>" in xml:
+        raise KontorError("Datenabholung ohne Transferhandle: ERiC würde mit 610001227 ablehnen (Programmfehler, "
+                          "nichts gesendet).")
     rb, sb = lib.EricRueckgabepufferErzeugen(), lib.EricRueckgabepufferErzeugen()
     try:
         rc = lib.EricBearbeiteVorgang(xml.encode("utf-8"), datenart.encode(), flags,
                                       ctypes.byref(druck) if druck else None, ctypes.byref(krypto) if krypto else None,
-                                      None, rb, sb)
+                                      ctypes.byref(transfer) if transfer is not None else None, rb, sb)
         rueckgabe, server = _text(lib, rb), _text(lib, sb)
         ticket = re.search(r"<TransferTicket>(.*?)</TransferTicket>", server) or \
             re.search(r"<Transferticket>(.*?)</Transferticket>", rueckgabe)
@@ -232,7 +238,9 @@ def abholen(anfrage_xml: str, datenart: str, zertifikat: Path, pin: str, herstel
             raise KontorError(f"Zertifikat lässt sich nicht öffnen: {_fehlertext(lib, rc)}")
         try:
             krypto = _Krypto(3, handle.value, pin.encode())
-            out["anfrage"] = anfrage = _vorgang(lib, anfrage_xml, datenart, ERIC_VALIDIERE | ERIC_SENDE, None, krypto)
+            transfer = ctypes.c_uint32(0)        # bündelt Anfrage und Bestätigung dieser Abholung
+            out["anfrage"] = anfrage = _vorgang(lib, anfrage_xml, datenart, ERIC_VALIDIERE | ERIC_SENDE, None, krypto,
+                                                transfer)
             if not anfrage["ok"]:
                 return out
             otto = _otto_lib(base)
@@ -270,7 +278,7 @@ def abholen(anfrage_xml: str, datenart: str, zertifikat: Path, pin: str, herstel
                 ablegen([p for p in out["pakete"] if "xml" in p])
             if bestaetigung is not None and fertig:
                 best = _vorgang(lib, bestaetigung(fertig), elstam.elstam_datenart("bestaetigung"),
-                                ERIC_VALIDIERE | ERIC_SENDE, None, krypto)
+                                ERIC_VALIDIERE | ERIC_SENDE, None, krypto, transfer)
                 out["bestaetigung"] = best
                 if best["ok"]:
                     out["bestaetigt"] = [b["id"] for b in elstam.bestaetigung_lesen(best["serverantwort"] or best["rueckgabe"])

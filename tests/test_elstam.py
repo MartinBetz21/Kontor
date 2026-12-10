@@ -300,3 +300,110 @@ class TestEric:
         anfrage = (b / "PostfachAnfrage" / "1_a1_PostfachAnfrage_send_Auth_Request.xml").read_text(encoding="utf-8")
         ours = el.postfach_anfrage(HID, True, LIEFERANT, bereitstellung="ESB")
         assert re.findall(r"<(\w+)", _nutz(ours))[:3] == re.findall(r"<(\w+)", _nutz(anfrage))[:3]
+
+
+class _Fn:
+    """Aufrufbar mit setzbaren `argtypes`/`restype` wie eine ctypes-Funktion."""
+    def __init__(self, f):
+        self.f = f
+
+    def __call__(self, *a):
+        return self.f(*a)
+
+
+class _ErsatzEric:
+    """Verhält sich bei der Datenabholung wie ERiC laut API-Referenz (`EricTransferHandle`): ohne Handle 610001227,
+    die Anfrage braucht ein mit 0 belegtes Handle und trägt einen Wert ein, Folgevorgänge müssen ihn unverändert
+    mitbringen. ELSTER selbst ist nicht erreichbar (Versand), daher dieser Ersatz statt der echten Bibliothek."""
+
+    ANTWORT = """<Elster xmlns="http://www.elster.de/elsterxml/schema/v11"><DatenTeil><Nutzdatenblock><Nutzdaten>
+        <Datenabholung xmlns="http://finkonsens.de/elster/elsterdatenabholung/v3" version="32">
+        <PostfachAnfrageAntwort einschraenkung="neue" max="1000"><DatenartBereitstellung name="AenderungslisteDUe"
+        anzahltreffer="1"><Bereitstellungen><Bereitstellung id="be1" groesse="100"><Datenpaket><ReferenzId>r1</ReferenzId>
+        <Groesse>100</Groesse></Datenpaket></Bereitstellung></Bereitstellungen></DatenartBereitstellung>
+        </PostfachAnfrageAntwort></Datenabholung></Nutzdaten></Nutzdatenblock></DatenTeil></Elster>"""
+    QUITTUNG = """<Elster xmlns="http://www.elster.de/elsterxml/schema/v11"><DatenTeil><Nutzdatenblock><Nutzdaten>
+        <Datenabholung xmlns="http://finkonsens.de/elster/elsterdatenabholung/v3" version="32"><PostfachBestaetigungAntwort>
+        <Bereitstellungen><Bereitstellung id="be1"><Rueckgabe><Code>0</Code><Text>ok</Text></Rueckgabe></Bereitstellung>
+        </Bereitstellungen></PostfachBestaetigungAntwort></Datenabholung></Nutzdaten></Nutzdatenblock></DatenTeil></Elster>"""
+
+    def __init__(self):
+        self.puffer, self.vorgaenge, self.handle = {}, [], 0
+        self.EricRueckgabepufferErzeugen = _Fn(self._neu)
+        self.EricRueckgabepufferInhalt = _Fn(lambda b: self.puffer[b].encode())
+        self.EricRueckgabepufferFreigeben = _Fn(lambda b: None)
+        self.EricHoleFehlerText = _Fn(lambda rc, b: self.puffer.__setitem__(b, f"Fehler {rc}"))
+        self.EricGetHandleToCertificate = _Fn(lambda h, p, pfad: 0)
+        self.EricCloseHandleToCertificate = _Fn(lambda h: 0)
+        self.EricDekodiereDaten = _Fn(lambda h, pin, daten, b: self.puffer.__setitem__(b, ANMELDEBESTAETIGUNG) or 0)
+        self.EricBearbeiteVorgang = _Fn(self._vorgang)
+
+    def _neu(self):
+        b = len(self.puffer) + 1
+        self.puffer[b] = ""
+        return b
+
+    def _vorgang(self, xml, datenart, flags, druck, krypto, transfer, rb, sb):
+        datenart = datenart.decode()
+        self.vorgaenge.append((datenart, None if transfer is None else transfer._obj.value))
+        if transfer is None:
+            return 610001227
+        if datenart.startswith("PostfachAnfrage"):
+            if transfer._obj.value != 0:
+                return 610001227
+            transfer._obj.value = self.handle = 4711
+            self.puffer[sb] = self.ANTWORT
+        else:
+            if transfer._obj.value != self.handle:
+                return 610001227
+            self.puffer[sb] = self.QUITTUNG
+        return 0
+
+
+class TestTransferhandle:
+    """Auftrag „ELStAM abholen“ scheiterte mit 610001227, weil die Anfrage ohne Transferhandle an ERiC ging."""
+
+    @pytest.fixture
+    def ersatz(self, monkeypatch, tmp_path):
+        from contextlib import contextmanager
+        lib = _ErsatzEric()
+
+        @contextmanager
+        def ersatz_eric():
+            yield lib, tmp_path
+
+        class Otto:
+            OttoInstanzErzeugen = staticmethod(lambda *a: 0)
+            OttoInstanzFreigeben = staticmethod(lambda *a: 0)
+
+        monkeypatch.setattr(eric, "_eric", ersatz_eric)
+        monkeypatch.setattr(eric, "eric_dir", lambda: tmp_path)
+        monkeypatch.setattr(eric, "_otto_lib", lambda base: Otto())
+        monkeypatch.setattr(eric, "_otto_holen", lambda *a: b"verschluesselt")
+        zert = tmp_path / "zert.pfx"
+        zert.write_bytes(b"x")
+        return lib, zert
+
+    def test_anfrage_und_bestaetigung_tragen_dasselbe_handle(self, ersatz):
+        lib, zert = ersatz
+        abgelegt = []
+        r = eric.abholen(el.postfach_anfrage(HID, True, LIEFERANT), el.elstam_datenart("anfrage"), zert, "pin", HID,
+                         bestaetigung=lambda ids: el.postfach_bestaetigung(ids, HID, True, LIEFERANT),
+                         ablegen=abgelegt.extend)
+        assert r["anfrage"]["ok"] and r["ok"], r
+        assert lib.vorgaenge == [("PostfachAnfrage_32", 0), ("PostfachBestaetigung_32", 4711)]
+        assert [p["bereitstellung"] for p in abgelegt] == ["be1"] and r["bestaetigt"] == ["be1"]
+
+    def test_ohne_handle_klare_meldung_statt_versand(self, ersatz):
+        lib, _ = ersatz
+        with pytest.raises(KontorError, match="Transferhandle"):
+            eric._vorgang(lib, el.postfach_anfrage(HID, True, LIEFERANT), el.elstam_datenart("anfrage"),
+                          eric.ERIC_VALIDIERE | eric.ERIC_SENDE)
+        assert lib.vorgaenge == []
+
+    def test_nur_pruefen_braucht_kein_handle(self, ersatz):
+        lib, _ = ersatz
+        lib.EricBearbeiteVorgang = _Fn(lambda *a: lib.vorgaenge.append(a[5]) or 0)
+        assert eric._vorgang(lib, el.postfach_anfrage(HID, True, LIEFERANT), el.elstam_datenart("anfrage"),
+                             eric.ERIC_VALIDIERE)["ok"]
+        assert lib.vorgaenge == [None]
