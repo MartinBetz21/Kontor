@@ -185,6 +185,22 @@ kontor --help                                        # all areas; `kontor <area>
 
 Areas: `einstellungen`, `profil`, `kunde`, `position`, `textvorlage`, `angebot`, `rechnung`, `dokument`, `zahlung`, `beleg`, `eingang`, `auswertung`, `bank`, `journal`, `export`, `pipeline`, `serie`, `abo`, `elster`, `nummernkreis`, `altbestand`, plus `init`, `einrichtung`, `mandanten`, `pruefen`, `backup` and `server`. `examples/demo.sh` shows the JSON shapes for settings, customers and invoices.
 
+### Real books: read from a copy, back up before writing
+
+Every Kontor command that opens a company database migrates it to the schema of the code, including `backup` and `pruefen`. The author's own installation therefore has a rule for agents and bots that use the CLI on real books: read Kontor databases only from a copy, and back them up before every write. Copy and backup are made with sqlite3 (`sqlite3 -readonly <data>/kontor.db ".backup <target>"`), never with Kontor. After a write, `pruefen` runs on a fresh copy; if it does not report `"ok": true`, the agent stops, names the backup and restores nothing on its own.
+
+The author uses a small private helper that does both steps (`lesen`, `schreiben`, `kopie`, `entsperren`) and refuses `init`, `backup`, `server` and `mandanten`. `lesen` accepts only read-only commands, and after a failed check the helper locks further writes.
+
+```sh
+# kontor_sicher.py is the author's own script, not part of Kontor
+kontor_sicher.py lesen      [--mandant M] -- <kontor command …>   # read-only command on a fresh copy
+kontor_sicher.py schreiben  [--mandant M] -- <kontor command …>   # backup, command, pruefen on a copy
+kontor_sicher.py kopie      [--mandant M] [--weg]                 # copy for sqlite3 queries; --weg removes it
+kontor_sicher.py entsperren [--mandant M]                         # lifts the lock, only after the owner of the books approves
+```
+
+Working in the web UI yourself is not covered by the rule.
+
 ## Adapting Kontor to another language or country
 
 ### What is Germany-specific
